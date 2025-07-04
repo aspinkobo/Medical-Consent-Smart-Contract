@@ -7,6 +7,9 @@
 (define-constant ERR_INVALID_EXPIRY (err u105))
 (define-constant ERR_ALREADY_EXISTS (err u106))
 (define-constant ERR_INVALID_PURPOSE (err u107))
+(define-constant ERR_TEMPLATE_NOT_FOUND (err u108))
+(define-constant ERR_TEMPLATE_INACTIVE (err u109))
+(define-constant ERR_INVALID_TEMPLATE (err u110))
 
 (define-map patients
   { patient-id: principal }
@@ -233,4 +236,125 @@
     )
     (ok true)
   )
+)
+
+
+(define-map consent-templates
+  { template-id: uint }
+  {
+    researcher-id: principal,
+    template-name: (string-ascii 100),
+    purpose: (string-ascii 200),
+    data-types: (list 10 (string-ascii 50)),
+    duration-blocks: uint,
+    created-at: uint,
+    active: bool,
+    usage-count: uint
+  }
+)
+
+(define-map researcher-templates
+  { researcher-id: principal }
+  { template-ids: (list 50 uint) }
+)
+
+(define-data-var template-counter uint u0)
+
+(define-public (create-consent-template 
+  (template-name (string-ascii 100))
+  (purpose (string-ascii 200))
+  (data-types (list 10 (string-ascii 50)))
+  (duration-blocks uint))
+  (let (
+    (researcher-id tx-sender)
+    (template-id (+ (var-get template-counter) u1))
+  )
+    (asserts! (> (len template-name) u0) ERR_INVALID_TEMPLATE)
+    (asserts! (> (len purpose) u0) ERR_INVALID_PURPOSE)
+    (asserts! (> duration-blocks u0) ERR_INVALID_EXPIRY)
+    
+    (map-set consent-templates
+      { template-id: template-id }
+      {
+        researcher-id: researcher-id,
+        template-name: template-name,
+        purpose: purpose,
+        data-types: data-types,
+        duration-blocks: duration-blocks,
+        created-at: stacks-block-height,
+        active: true,
+        usage-count: u0
+      }
+    )
+    
+    (let ((existing-templates (default-to { template-ids: (list) }
+           (map-get? researcher-templates { researcher-id: researcher-id }))))
+      (map-set researcher-templates
+        { researcher-id: researcher-id }
+        { template-ids: (unwrap-panic (as-max-len? (append (get template-ids existing-templates) template-id) u50)) }
+      )
+    )
+    
+    (var-set template-counter template-id)
+    (ok template-id)
+  )
+)
+
+(define-public (grant-consent-from-template (template-id uint))
+  (let (
+    (patient-id tx-sender)
+    (template-data (unwrap! (map-get? consent-templates { template-id: template-id }) ERR_TEMPLATE_NOT_FOUND))
+    (consent-id (+ (var-get consent-counter) u1))
+    (expires-at (+ stacks-block-height (get duration-blocks template-data)))
+  )
+    (asserts! (is-some (map-get? patients { patient-id: patient-id })) ERR_PATIENT_NOT_FOUND)
+    (asserts! (get active template-data) ERR_TEMPLATE_INACTIVE)
+    
+    (map-set consents
+      { consent-id: consent-id }
+      {
+        patient-id: patient-id,
+        researcher-id: (get researcher-id template-data),
+        purpose: (get purpose template-data),
+        data-types: (get data-types template-data),
+        granted-at: stacks-block-height,
+        expires-at: expires-at,
+        revoked: false,
+        revoked-at: none,
+        active: true
+      }
+    )
+    
+    (map-set consent-templates
+      { template-id: template-id }
+      (merge template-data { usage-count: (+ (get usage-count template-data) u1) })
+    )
+    
+    (var-set consent-counter consent-id)
+    (ok consent-id)
+  )
+)
+
+(define-public (toggle-template-status (template-id uint))
+  (let ((template-data (unwrap! (map-get? consent-templates { template-id: template-id }) ERR_TEMPLATE_NOT_FOUND)))
+    (asserts! (is-eq tx-sender (get researcher-id template-data)) ERR_UNAUTHORIZED)
+    
+    (map-set consent-templates
+      { template-id: template-id }
+      (merge template-data { active: (not (get active template-data)) })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-consent-template (template-id uint))
+  (map-get? consent-templates { template-id: template-id })
+)
+
+(define-read-only (get-researcher-templates (researcher-id principal))
+  (map-get? researcher-templates { researcher-id: researcher-id })
+)
+
+(define-read-only (get-active-templates)
+  (var-get template-counter)
 )
