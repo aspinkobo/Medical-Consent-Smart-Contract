@@ -11,6 +11,10 @@
 (define-constant ERR_TEMPLATE_INACTIVE (err u109))
 (define-constant ERR_INVALID_TEMPLATE (err u110))
 
+(define-constant ERR_NOTIFICATION_EXISTS (err u111))
+(define-constant ERR_NOTIFICATION_NOT_FOUND (err u112))
+(define-constant ERR_INVALID_ADVANCE_BLOCKS (err u113))
+
 (define-map patients
   { patient-id: principal }
   {
@@ -357,4 +361,114 @@
 
 (define-read-only (get-active-templates)
   (var-get template-counter)
+)
+
+
+(define-map consent-notifications
+  { consent-id: uint, subscriber: principal }
+  {
+    advance-blocks: uint,
+    created-at: uint,
+    active: bool
+  }
+)
+
+(define-map subscriber-notifications
+  { subscriber: principal }
+  { consent-ids: (list 200 uint) }
+)
+
+(define-map notification-log
+  { consent-id: uint, triggered-at: uint }
+  {
+    subscriber: principal,
+    blocks-remaining: uint,
+    notification-sent: bool
+  }
+)
+
+(define-data-var notification-counter uint u0)
+
+(define-public (subscribe-to-expiration-notification (consent-id uint) (advance-blocks uint))
+  (let (
+    (subscriber tx-sender)
+    (consent-data (unwrap! (map-get? consents { consent-id: consent-id }) ERR_CONSENT_NOT_FOUND))
+  )
+    (asserts! (> advance-blocks u0) ERR_INVALID_ADVANCE_BLOCKS)
+    (asserts! (is-eq subscriber (get researcher-id consent-data)) ERR_UNAUTHORIZED)
+    (asserts! (is-none (map-get? consent-notifications { consent-id: consent-id, subscriber: subscriber })) ERR_NOTIFICATION_EXISTS)
+    
+    (map-set consent-notifications
+      { consent-id: consent-id, subscriber: subscriber }
+      {
+        advance-blocks: advance-blocks,
+        created-at: stacks-block-height,
+        active: true
+      }
+    )
+    
+    (let ((existing-subscriptions (default-to { consent-ids: (list) }
+           (map-get? subscriber-notifications { subscriber: subscriber }))))
+      (map-set subscriber-notifications
+        { subscriber: subscriber }
+        { consent-ids: (unwrap-panic (as-max-len? (append (get consent-ids existing-subscriptions) consent-id) u200)) }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (unsubscribe-from-notification (consent-id uint))
+  (let ((subscriber tx-sender))
+    (asserts! (is-some (map-get? consent-notifications { consent-id: consent-id, subscriber: subscriber })) ERR_NOTIFICATION_NOT_FOUND)
+    
+    (map-delete consent-notifications { consent-id: consent-id, subscriber: subscriber })
+    (ok true)
+  )
+)
+
+(define-public (trigger-expiration-notification (consent-id uint) (subscriber principal))
+  (let (
+    (consent-data (unwrap! (map-get? consents { consent-id: consent-id }) ERR_CONSENT_NOT_FOUND))
+    (notification-data (unwrap! (map-get? consent-notifications { consent-id: consent-id, subscriber: subscriber }) ERR_NOTIFICATION_NOT_FOUND))
+    (blocks-until-expiry (- (get expires-at consent-data) stacks-block-height))
+  )
+    (asserts! (get active notification-data) ERR_NOTIFICATION_NOT_FOUND)
+    (asserts! (<= blocks-until-expiry (get advance-blocks notification-data)) ERR_INVALID_ADVANCE_BLOCKS)
+    
+    (map-set notification-log
+      { consent-id: consent-id, triggered-at: stacks-block-height }
+      {
+        subscriber: subscriber,
+        blocks-remaining: blocks-until-expiry,
+        notification-sent: true
+      }
+    )
+    (ok blocks-until-expiry)
+  )
+)
+
+(define-read-only (get-notification-subscription (consent-id uint) (subscriber principal))
+  (map-get? consent-notifications { consent-id: consent-id, subscriber: subscriber })
+)
+
+(define-read-only (get-subscriber-notifications (subscriber principal))
+  (map-get? subscriber-notifications { subscriber: subscriber })
+)
+
+(define-read-only (should-notify-expiration (consent-id uint) (subscriber principal))
+  (match (map-get? consent-notifications { consent-id: consent-id, subscriber: subscriber })
+    notification-data (match (map-get? consents { consent-id: consent-id })
+      consent-data (let ((blocks-until-expiry (- (get expires-at consent-data) stacks-block-height)))
+        (and 
+          (get active notification-data)
+          (<= blocks-until-expiry (get advance-blocks notification-data))
+          (> blocks-until-expiry u0)
+          (not (get revoked consent-data))
+        )
+      )
+      false
+    )
+    false
+  )
 )
