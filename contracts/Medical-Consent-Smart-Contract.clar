@@ -472,3 +472,87 @@
     false
   )
 )
+
+(define-map audit-events
+  { event-id: uint }
+  {
+    consent-id: uint,
+    actor: principal,
+    action: (string-ascii 20),
+    timestamp: uint,
+    details: (optional (string-ascii 100)),
+    block-height: uint
+  }
+)
+
+(define-map consent-audit-trail
+  { consent-id: uint }
+  { event-ids: (list 100 uint) }
+)
+
+(define-data-var audit-counter uint u0)
+
+(define-private (log-audit-event 
+  (consent-id uint) 
+  (action (string-ascii 20)) 
+  (details (optional (string-ascii 100))))
+  (let (
+    (event-id (+ (var-get audit-counter) u1))
+    (actor tx-sender)
+  )
+    (map-set audit-events
+      { event-id: event-id }
+      {
+        consent-id: consent-id,
+        actor: actor,
+        action: action,
+        timestamp: stacks-block-height,
+        details: details,
+        block-height: stacks-block-height
+      }
+    )
+    
+    (let ((existing-trail (default-to { event-ids: (list) }
+           (map-get? consent-audit-trail { consent-id: consent-id }))))
+      (map-set consent-audit-trail
+        { consent-id: consent-id }
+        { event-ids: (unwrap-panic (as-max-len? 
+          (append (get event-ids existing-trail) event-id) u100)) }
+      )
+    )
+    
+    (var-set audit-counter event-id)
+    event-id
+  )
+)
+
+(define-public (audit-revoke-consent (consent-id uint))
+  (let ((consent-data (unwrap! (map-get? consents { consent-id: consent-id }) ERR_CONSENT_NOT_FOUND)))
+    (asserts! (is-eq tx-sender (get patient-id consent-data)) ERR_UNAUTHORIZED)
+    (asserts! (not (get revoked consent-data)) ERR_CONSENT_REVOKED)
+    
+    (log-audit-event consent-id "revoked" (some "Patient revoked consent"))
+    
+    (map-set consents
+      { consent-id: consent-id }
+      (merge consent-data {
+        revoked: true,
+        revoked-at: (some stacks-block-height),
+        active: false
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-consent-audit-trail (consent-id uint))
+  (map-get? consent-audit-trail { consent-id: consent-id })
+)
+
+(define-read-only (get-audit-event (event-id uint))
+  (map-get? audit-events { event-id: event-id })
+)
+
+(define-read-only (get-total-audit-events)
+  (var-get audit-counter)
+)
