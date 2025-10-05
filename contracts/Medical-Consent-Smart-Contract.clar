@@ -15,6 +15,12 @@
 (define-constant ERR_NOTIFICATION_NOT_FOUND (err u112))
 (define-constant ERR_INVALID_ADVANCE_BLOCKS (err u113))
 
+(define-constant ERR_DELEGATION_EXISTS (err u114))
+(define-constant ERR_DELEGATION_NOT_FOUND (err u115))
+(define-constant ERR_DELEGATION_EXPIRED (err u116))
+(define-constant ERR_DELEGATION_INACTIVE (err u117))
+(define-constant ERR_INVALID_DELEGATEE (err u118))
+
 (define-map patients
   { patient-id: principal }
   {
@@ -555,4 +561,98 @@
 
 (define-read-only (get-total-audit-events)
   (var-get audit-counter)
+)
+
+
+(define-map patient-delegations
+  { patient-id: principal, delegatee: principal }
+  {
+    granted-at: uint,
+    expires-at: uint,
+    can-grant: bool,
+    can-revoke: bool,
+    can-extend: bool,
+    active: bool,
+    usage-count: uint
+  }
+)
+
+(define-map delegatee-patients
+  { delegatee: principal }
+  { patient-ids: (list 20 principal) }
+)
+
+(define-public (delegate-authority (delegatee principal) (duration-blocks uint) (can-grant bool) (can-revoke bool) (can-extend bool))
+  (let ((patient-id tx-sender))
+    (asserts! (is-some (map-get? patients { patient-id: patient-id })) ERR_PATIENT_NOT_FOUND)
+    (asserts! (not (is-eq patient-id delegatee)) ERR_INVALID_DELEGATEE)
+    (asserts! (is-none (map-get? patient-delegations { patient-id: patient-id, delegatee: delegatee })) ERR_DELEGATION_EXISTS)
+    (asserts! (> duration-blocks u0) ERR_INVALID_EXPIRY)
+    
+    (map-set patient-delegations
+      { patient-id: patient-id, delegatee: delegatee }
+      { granted-at: stacks-block-height, expires-at: (+ stacks-block-height duration-blocks), can-grant: can-grant, can-revoke: can-revoke, can-extend: can-extend, active: true, usage-count: u0 }
+    )
+    
+    (let ((existing-delegatees (default-to { patient-ids: (list) } (map-get? delegatee-patients { delegatee: delegatee }))))
+      (map-set delegatee-patients { delegatee: delegatee } { patient-ids: (unwrap-panic (as-max-len? (append (get patient-ids existing-delegatees) patient-id) u20)) })
+    )
+    (ok true)
+  )
+)
+
+(define-public (revoke-delegation (delegatee principal))
+  (let ((patient-id tx-sender) (delegation-data (unwrap! (map-get? patient-delegations { patient-id: patient-id, delegatee: delegatee }) ERR_DELEGATION_NOT_FOUND)))
+    (map-set patient-delegations { patient-id: patient-id, delegatee: delegatee } (merge delegation-data { active: false }))
+    (ok true)
+  )
+)
+
+(define-private (check-delegation (patient-id principal) (delegatee principal) (permission (string-ascii 10)))
+  (match (map-get? patient-delegations { patient-id: patient-id, delegatee: delegatee })
+    delegation-data (and (get active delegation-data) (< stacks-block-height (get expires-at delegation-data)) (if (is-eq permission "grant") (get can-grant delegation-data) (if (is-eq permission "revoke") (get can-revoke delegation-data) (get can-extend delegation-data))))
+    false
+  )
+)
+
+(define-public (delegated-grant-consent (patient-id principal) (researcher-id principal) (purpose (string-ascii 200)) (data-types (list 10 (string-ascii 50))) (duration-blocks uint))
+  (begin
+    (asserts! (check-delegation patient-id tx-sender "grant") ERR_UNAUTHORIZED)
+    (let ((consent-id (+ (var-get consent-counter) u1)) (expires-at (+ stacks-block-height duration-blocks)))
+      (asserts! (is-some (map-get? patients { patient-id: patient-id })) ERR_PATIENT_NOT_FOUND)
+      (map-set consents { consent-id: consent-id } { patient-id: patient-id, researcher-id: researcher-id, purpose: purpose, data-types: data-types, granted-at: stacks-block-height, expires-at: expires-at, revoked: false, revoked-at: none, active: true })
+      (var-set consent-counter consent-id)
+      (ok consent-id)
+    )
+  )
+)
+
+(define-public (delegated-revoke-consent (patient-id principal) (consent-id uint))
+  (let ((consent-data (unwrap! (map-get? consents { consent-id: consent-id }) ERR_CONSENT_NOT_FOUND)))
+    (asserts! (is-eq patient-id (get patient-id consent-data)) ERR_UNAUTHORIZED)
+    (asserts! (check-delegation patient-id tx-sender "revoke") ERR_UNAUTHORIZED)
+    (map-set consents { consent-id: consent-id } (merge consent-data { revoked: true, revoked-at: (some stacks-block-height), active: false }))
+    (ok true)
+  )
+)
+
+(define-public (delegated-extend-consent (patient-id principal) (consent-id uint) (additional-blocks uint))
+  (let ((consent-data (unwrap! (map-get? consents { consent-id: consent-id }) ERR_CONSENT_NOT_FOUND)))
+    (asserts! (is-eq patient-id (get patient-id consent-data)) ERR_UNAUTHORIZED)
+    (asserts! (check-delegation patient-id tx-sender "extend") ERR_UNAUTHORIZED)
+    (map-set consents { consent-id: consent-id } (merge consent-data { expires-at: (+ (get expires-at consent-data) additional-blocks) }))
+    (ok true)
+  )
+)
+
+(define-read-only (get-delegation (patient-id principal) (delegatee principal))
+  (map-get? patient-delegations { patient-id: patient-id, delegatee: delegatee })
+)
+
+(define-read-only (get-delegatee-patients (delegatee principal))
+  (map-get? delegatee-patients { delegatee: delegatee })
+)
+
+(define-read-only (is-delegation-active (patient-id principal) (delegatee principal))
+  (match (map-get? patient-delegations { patient-id: patient-id, delegatee: delegatee }) delegation-data (and (get active delegation-data) (< stacks-block-height (get expires-at delegation-data))) false)
 )
