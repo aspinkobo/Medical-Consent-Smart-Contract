@@ -21,6 +21,13 @@
 (define-constant ERR_DELEGATION_INACTIVE (err u117))
 (define-constant ERR_INVALID_DELEGATEE (err u118))
 
+(define-constant ERR_MULTISIG_NOT_FOUND (err u119))
+(define-constant ERR_MULTISIG_EXISTS (err u120))
+(define-constant ERR_ALREADY_APPROVED (err u121))
+(define-constant ERR_NOT_APPROVER (err u122))
+(define-constant ERR_THRESHOLD_NOT_MET (err u123))
+(define-constant ERR_INVALID_THRESHOLD (err u124))
+
 (define-map patients
   { patient-id: principal }
   {
@@ -655,4 +662,98 @@
 
 (define-read-only (is-delegation-active (patient-id principal) (delegatee principal))
   (match (map-get? patient-delegations { patient-id: patient-id, delegatee: delegatee }) delegation-data (and (get active delegation-data) (< stacks-block-height (get expires-at delegation-data))) false)
+)
+
+(define-map multisig-consents
+  { multisig-id: uint }
+  {
+    patient-id: principal,
+    researcher-id: principal,
+    purpose: (string-ascii 200),
+    data-types: (list 10 (string-ascii 50)),
+    duration-blocks: uint,
+    approvers: (list 5 principal),
+    threshold: uint,
+    created-at: uint,
+    expires-proposal-at: uint,
+    finalized: bool
+  }
+)
+
+(define-map multisig-approvals
+  { multisig-id: uint, approver: principal }
+  { approved-at: uint, signature-valid: bool }
+)
+
+(define-map multisig-approval-count
+  { multisig-id: uint }
+  { count: uint }
+)
+
+(define-data-var multisig-counter uint u0)
+
+(define-public (create-multisig-consent
+  (researcher-id principal)
+  (purpose (string-ascii 200))
+  (data-types (list 10 (string-ascii 50)))
+  (duration-blocks uint)
+  (approvers (list 5 principal))
+  (threshold uint)
+  (proposal-duration uint))
+  (let ((patient-id tx-sender) (multisig-id (+ (var-get multisig-counter) u1)))
+    (asserts! (is-some (map-get? patients { patient-id: patient-id })) ERR_PATIENT_NOT_FOUND)
+    (asserts! (and (> threshold u0) (<= threshold (len approvers))) ERR_INVALID_THRESHOLD)
+    (map-set multisig-consents { multisig-id: multisig-id }
+      { patient-id: patient-id, researcher-id: researcher-id, purpose: purpose, data-types: data-types,
+        duration-blocks: duration-blocks, approvers: approvers, threshold: threshold,
+        created-at: stacks-block-height, expires-proposal-at: (+ stacks-block-height proposal-duration), finalized: false })
+    (map-set multisig-approval-count { multisig-id: multisig-id } { count: u0 })
+    (var-set multisig-counter multisig-id)
+    (ok multisig-id)
+  )
+)
+
+(define-public (approve-multisig-consent (multisig-id uint))
+  (let ((multisig-data (unwrap! (map-get? multisig-consents { multisig-id: multisig-id }) ERR_MULTISIG_NOT_FOUND))
+        (approver tx-sender))
+    (asserts! (is-some (index-of (get approvers multisig-data) approver)) ERR_NOT_APPROVER)
+    (asserts! (< stacks-block-height (get expires-proposal-at multisig-data)) ERR_CONSENT_EXPIRED)
+    (asserts! (not (get finalized multisig-data)) ERR_MULTISIG_EXISTS)
+    (asserts! (is-none (map-get? multisig-approvals { multisig-id: multisig-id, approver: approver })) ERR_ALREADY_APPROVED)
+    (map-set multisig-approvals { multisig-id: multisig-id, approver: approver }
+      { approved-at: stacks-block-height, signature-valid: true })
+    (let ((current-count (get count (unwrap-panic (map-get? multisig-approval-count { multisig-id: multisig-id })))))
+      (map-set multisig-approval-count { multisig-id: multisig-id } { count: (+ current-count u1) }))
+    (ok true)
+  )
+)
+
+(define-public (finalize-multisig-consent (multisig-id uint))
+  (let ((multisig-data (unwrap! (map-get? multisig-consents { multisig-id: multisig-id }) ERR_MULTISIG_NOT_FOUND))
+        (approval-count (get count (unwrap! (map-get? multisig-approval-count { multisig-id: multisig-id }) ERR_MULTISIG_NOT_FOUND))))
+    (asserts! (>= approval-count (get threshold multisig-data)) ERR_THRESHOLD_NOT_MET)
+    (asserts! (not (get finalized multisig-data)) ERR_MULTISIG_EXISTS)
+    (map-set multisig-consents { multisig-id: multisig-id } (merge multisig-data { finalized: true }))
+    (let ((consent-id (+ (var-get consent-counter) u1))
+          (expires-at (+ stacks-block-height (get duration-blocks multisig-data))))
+      (map-set consents { consent-id: consent-id }
+        { patient-id: (get patient-id multisig-data), researcher-id: (get researcher-id multisig-data),
+          purpose: (get purpose multisig-data), data-types: (get data-types multisig-data),
+          granted-at: stacks-block-height, expires-at: expires-at, revoked: false, revoked-at: none, active: true })
+      (var-set consent-counter consent-id)
+      (ok consent-id)
+    )
+  )
+)
+
+(define-read-only (get-multisig-consent (multisig-id uint))
+  (map-get? multisig-consents { multisig-id: multisig-id })
+)
+
+(define-read-only (get-multisig-approval-status (multisig-id uint))
+  (map-get? multisig-approval-count { multisig-id: multisig-id })
+)
+
+(define-read-only (has-approved (multisig-id uint) (approver principal))
+  (is-some (map-get? multisig-approvals { multisig-id: multisig-id, approver: approver }))
 )
